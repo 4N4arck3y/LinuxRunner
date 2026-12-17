@@ -1,0 +1,123 @@
+name: Simulator test
+
+# Builds the app for the iOS Simulator on a GitHub-hosted Mac, launches it,
+# installs Kali with the app's own installer and runs commands in the Kali
+# terminal. Screenshots, logs and the command output are uploaded as a run
+# artifact. A simulator run is not a physical-device test.
+
+on:
+  push:
+    branches:
+      - kali
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulator-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    name: Launch, install Kali, run commands
+    # Standard hosted runner with Xcode 27 (free for public repositories).
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check out pinned submodules
+        run: git submodule update --init --recursive --checkout -- deps/libapps deps/libarchive deps/glslang deps/spirv-cross
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          need() { command -v "$1" >/dev/null 2>&1 || brew install "$2"; }
+          need meson meson
+          need ninja ninja
+          need cmake cmake
+          need ld.lld lld
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            lld_bin="$(brew --prefix lld)/bin"
+            echo "$lld_bin" >> "$GITHUB_PATH"
+            export PATH="$lld_bin:$PATH"
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          rustup target add aarch64-apple-ios-sim
+          xcodebuild -version
+
+      - name: Build the pairing library for the simulator
+        run: |
+          set -euo pipefail
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          (cd deps/lr-pairing && cargo build --release --target aarch64-apple-ios-sim)
+          mkdir -p build/lr-pairing
+          cp deps/lr-pairing/target/aarch64-apple-ios-sim/release/liblr_pairing.a build/lr-pairing/liblr_pairing.a
+
+      - name: Build for the iOS Simulator
+        run: |
+          set -uo pipefail
+          DEVELOPER_DIR="$(xcode-select -p)"
+          export DEVELOPER_DIR
+          mkdir -p build/sim-test
+          xcodebuild -project iSH.xcodeproj -scheme LinuxRunner -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$PWD/build/sim-derived" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            "LINUXRUNNER_CMAKE=$(command -v cmake)" \
+            "LINUXRUNNER_SOURCE_COMMIT=$(git rev-parse HEAD)" \
+            LINUXRUNNER_DIAGNOSTIC=NO \
+            build > build/sim-test/xcodebuild.log 2>&1
+          status=$?
+          if [ "$status" != 0 ]; then
+            grep -nE "error:|fatal error|BUILD FAILED|Command PhaseScriptExecution failed" build/sim-test/xcodebuild.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            echo "----- last 200 lines of xcodebuild.log -----"
+            tail -n 200 build/sim-test/xcodebuild.log
+            exit "$status"
+          fi
+          tail -n 5 build/sim-test/xcodebuild.log
+          ls -d build/sim-derived/Build/Products/*/LinuxRunner.app
+
+      - name: Run the simulator test
+        run: |
+          set -uo pipefail
+          app=$(ls -d build/sim-derived/Build/Products/*-iphonesimulator/LinuxRunner.app | head -n 1)
+          bash tests/ci/sim-kali-smoke.sh "$app" build/sim-test
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "### Simulator test"
+            echo '```'
+            cat build/sim-test/summary.txt 2>/dev/null || echo "no summary written"
+            echo '```'
+            if [ -f build/sim-test/kali-smoke.txt ]; then
+              echo "### Output of the commands run inside Kali"
+              echo '```'
+              cat build/sim-test/kali-smoke.txt
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulator-test
+          path: build/sim-test
+          if-no-files-found: warn
+          retention-days: 14

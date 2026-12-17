@@ -3196,6 +3196,7 @@ enum SimulatorWorkflow {
     private static var reports = 0
     private static var installer: DebianInstaller?
     private static var fedoraInstaller: FedoraInstaller?
+    private static var kaliInstaller: KaliInstaller?
     @MainActor private static func packageDiscoveryContract(_ manager: EnvironmentManager) async {
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first,
@@ -3559,6 +3560,14 @@ enum SimulatorWorkflow {
                     debian.install { environment in
                         manager.acceptInstalled(environment); LRRuntimeBridge.setNextRootName(environment.rootfsName)
                         LRRuntimeBridge.desktopTrace("simulator", result: "ok", detail: "debian installed root=\(environment.rootfsName)")
+                    }
+                case "install-kali":
+                    // The app's own Kali installer (download, verify, import), then
+                    // selected for the next launch, as the setup wizard does.
+                    let kali = KaliInstaller(); kaliInstaller = kali
+                    kali.install { environment in
+                        manager.acceptInstalled(environment); LRRuntimeBridge.setNextRootName(environment.rootfsName)
+                        LRRuntimeBridge.desktopTrace("simulator", result: "ok", detail: "kali installed root=\(environment.rootfsName)")
                     }
                 case "close": NotificationCenter.default.post(name: Notification.Name("LRSimulatorClose"), object: nil)
                 case "retry": NotificationCenter.default.post(name: Notification.Name("LRSimulatorRetry"), object: nil)
