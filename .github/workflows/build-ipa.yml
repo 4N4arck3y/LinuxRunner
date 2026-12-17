@@ -1,0 +1,123 @@
+name: Build unsigned IPA
+
+# Compiles the app on a GitHub-hosted Mac and publishes an unsigned IPA as a
+# run artifact. The IPA carries no Apple signature: sign and install it with
+# your own sideloading tool.
+
+on:
+  push:
+    branches:
+      - kali
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Unsigned IPA (interpreter variant)
+    # Standard hosted runner with Xcode 27. Do not switch to the -xlarge
+    # label: larger runners are billed even in public repositories.
+    runs-on: xcode-27
+    timeout-minutes: 150
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check out pinned submodules
+        run: git submodule update --init --recursive --checkout -- deps/libapps deps/libarchive deps/glslang deps/spirv-cross
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          need() { command -v "$1" >/dev/null 2>&1 || brew install "$2"; }
+          need meson meson
+          need ninja ninja
+          need cmake cmake
+          need ld.lld lld
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            lld_bin="$(brew --prefix lld)/bin"
+            echo "$lld_bin" >> "$GITHUB_PATH"
+            export PATH="$lld_bin:$PATH"
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          rustup target add aarch64-apple-ios
+          meson --version
+          ninja --version
+          cmake --version | head -n 1
+          ld.lld --version
+          cargo --version
+
+      - name: Build IPA
+        run: |
+          set -euo pipefail
+          DEVELOPER_DIR="$(xcode-select -p)"
+          export DEVELOPER_DIR
+          scripts/build-ipa.sh --unsigned
+
+      - name: Summarize result
+        if: always()
+        run: |
+          {
+            echo "### Build output"
+            echo '```'
+            ls -la build/releases 2>/dev/null || echo "no release directory"
+            cat build/releases/SIGNING-STATUS.txt 2>/dev/null || true
+            cat build/releases/*.ipa.sha256 2>/dev/null || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report compiler errors
+        if: failure()
+        run: |
+          log=build/releases/archive.log
+          if [ -f "$log" ]; then
+            grep -nE "error:|fatal error|ARCHIVE FAILED|Command PhaseScriptExecution failed" "$log" | head -n 25 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            echo "----- last 150 lines of archive.log -----"
+            tail -n 150 "$log"
+          else
+            echo "::error::The build stopped before xcodebuild wrote build/releases/archive.log"
+          fi
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-ipa
+          path: |
+            build/releases/*.ipa
+            build/releases/*.ipa.sha256
+            build/releases/SIGNING-STATUS.txt
+            build/releases/*.validation.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: build/releases/archive.log
+          if-no-files-found: ignore
+          retention-days: 7
